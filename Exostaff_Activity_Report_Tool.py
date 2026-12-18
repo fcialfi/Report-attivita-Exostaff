@@ -1022,15 +1022,38 @@ def release_lock(force: bool = False) -> None:
 # App state persistence
 # ---------------------------------------------------------------------------
 
+def _read_app_state() -> dict:
+    try:
+        state = json.loads(APP_STATE_FILE.read_text(encoding="utf-8"))
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_pref(key: str, default=None):
+    """One per-user preference stored in app_state.json."""
+    return _read_app_state().get(key, default)
+
+
+def save_pref(key: str, value) -> None:
+    try:
+        state = _read_app_state()
+        state[key] = value
+        APP_STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    except OSError as exc:
+        log.warning("save_pref %s failed: %s", key, exc)
+
+
 def save_app_state(template_path: Path | None, users: list[str], tasks: list[tuple],
                    last_user: str = "",
                    last_io_dir: str = "") -> None:
     try:
-        state = {
+        state = _read_app_state()   # keep other preferences (e.g. hide_empty_tasks)
+        state.update({
             "template_path": str(template_path) if template_path else None,
             "last_user":     last_user,
             "last_io_dir":   last_io_dir,
-        }
+        })
         APP_STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
     except Exception as exc:
         log.warning("save_app_state failed: %s", exc)
@@ -2678,8 +2701,10 @@ def _match_template_row(entry: dict, task_rows: list[tuple], table_wp: str) -> i
     return None
 
 
-def generate_monthly_docx(template_path, data: list, year: int, month: int, out_path: str) -> list[str]:
-    """Fill the Word template. Returns warnings for entries that could not be placed."""
+def generate_monthly_docx(template_path, data: list, year: int, month: int, out_path: str,
+                          hide_empty: bool = False) -> list[str]:
+    """Fill the Word template. Returns warnings for entries that could not be placed.
+    hide_empty: drop the task rows (and their description rows) without effort."""
     # Update month/date text on a copy of the TEMPLATE first: patching the
     # finished document would also rewrite users' descriptions
     # (e.g. "the April 2026 review" -> "the September 2026 review").
@@ -2798,6 +2823,7 @@ def generate_monthly_docx(template_path, data: list, year: int, month: int, out_
                 continue
             acts_by_row[row_idx].extend(entries)
 
+        empty_rows: list = []   # task + description rows of tasks without effort
         for idx, r in enumerate(rows):
             c0 = r.cells[0].text.strip()
             if c0.isdigit():
@@ -2821,6 +2847,20 @@ def generate_monthly_docx(template_path, data: list, year: int, month: int, out_
                     else:
                         text = "No activity in the reporting period"
                     set_cell_text(desc_cell, text)
+                if effort <= 0:
+                    empty_rows.append(r)
+                    if idx + 1 < len(rows) and not rows[idx + 1].cells[0].text.strip().isdigit():
+                        empty_rows.append(rows[idx + 1])
+        if hide_empty:
+            n_task_rows = len(task_rows)
+            n_empty = sum(1 for r in empty_rows if r.cells[0].text.strip().isdigit())
+            # a user with no activity at all keeps the first task row, so the
+            # table still says "No activity in the reporting period"
+            if n_empty == n_task_rows:
+                empty_rows = empty_rows[2:] if len(empty_rows) > 1 and \
+                    not empty_rows[1].cells[0].text.strip().isdigit() else empty_rows[1:]
+            for r in empty_rows:
+                r._tr.getparent().remove(r._tr)
         user_efforts[user] = total_effort
         for r in table.rows:
             label = r.cells[1].text.strip()
@@ -5582,6 +5622,12 @@ class App:
         _action(1, 4, "📊  Statistics", self.show_stats, "Show monthly statistics by user, task and project.")
         _action(1, 5, "📈  Task trend", self.show_trend,
                 "Effort per task over several months, with a chart.")
+        self.hide_empty_var = tk.BooleanVar(value=bool(load_pref("hide_empty_tasks", False)))
+        chk_hide = ttk.Checkbutton(bottom, text="Hide empty tasks", variable=self.hide_empty_var,
+                                   command=lambda: save_pref("hide_empty_tasks", self.hide_empty_var.get()))
+        chk_hide.grid(row=1, column=6, sticky="w", padx=(0, 4), pady=(4, 0))
+        add_tooltip(chk_hide, "Monthly Word: leave out the tasks without activity in the month "
+                              "(instead of 0 PD and \"No activity in the reporting period\").")
 
         ttk.Separator(bottom, orient="vertical").grid(row=0, column=7, rowspan=2, sticky="ns", padx=(8, 8))
         btn_exit = ttk.Button(bottom, text="✖  Exit", command=self.on_close, style="Danger.TButton")
@@ -6896,6 +6942,7 @@ class App:
         )
         if not out:
             return
+        hide_empty = bool(self.hide_empty_var.get())
 
         # Show spinner IMMEDIATELY after file chosen — all heavy work runs inside it
         import threading
@@ -6947,7 +6994,7 @@ class App:
                 result["monthly_data"] = monthly_data
 
                 result["unmapped"] = generate_monthly_docx(
-                    self.template_path, monthly_data, y, m, out)
+                    self.template_path, monthly_data, y, m, out, hide_empty=hide_empty)
                 log.warning("monthly: DONE — weekly files still present: %s",
                             [f.name for f in weekly_dir().glob("week_*_CW*.json")])
             except Exception as exc:
@@ -6976,7 +7023,7 @@ class App:
                     "No saved weekly entries found for the selected month.\n\nGenerate an empty report anyway?",
                 ):
                     return
-                generate_monthly_docx(self.template_path, [], y, m, out)
+                generate_monthly_docx(self.template_path, [], y, m, out, hide_empty=hide_empty)
 
             if result.get("skipped"):
                 messagebox.showwarning(
@@ -7286,6 +7333,8 @@ At the end of each month:
      list). In the first 10 days of a month the previous one is proposed.
   3. Click "📄 Monthly Word" (row "Month" of the bottom bar).
   4. Choose where to save the output .docx file.
+     Tick "Hide empty tasks" to leave out the tasks without activity
+     in the month (otherwise they show 0 PD and "No activity...").
 
 The tool reads all weekly archives for that month from the
 Working folder and fills the Word template automatically.

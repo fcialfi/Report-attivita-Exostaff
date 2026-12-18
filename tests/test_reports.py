@@ -162,3 +162,33 @@ def test_report_parameters_empty_keeps_template(real_config, tmp_path):
     got = T.template_report_params(out)
     assert got["EUM Technical Officer"] == "Mario Rossi"
     assert got["Contract"] == "EUM/CO/24/4600002812/AC" and got["WP"] == "06"
+
+
+def test_monthly_hide_empty_tasks(real_config, tmp_path):
+    T = real_config
+    title9 = T._task_titles[(9, "")]
+    data = [entry("2026-10-05", "satsim a", task=9, wp="", title=title9, effort=1, user="Fabio CIALFI")]
+    full, _ = make(T, data, tmp_path)
+    out = tmp_path / "hidden.docx"
+    assert T.generate_monthly_docx(TEMPLATE, data, 2026, 10, str(out), hide_empty=True) == []
+    doc = docx.Document(str(out))
+    fabio = user_table(doc, "Fabio CIALFI")
+    tasks = [r.cells[0].text.strip() for r in fabio.rows if r.cells[0].text.strip().isdigit()]
+    assert len(tasks) == 1 and rows_with_effort(fabio) == {int(tasks[0]): 1.0}
+    texts = [r.cells[1].text for r in fabio.rows]
+    assert "• satsim a" in texts and not any("No activity" in t for t in texts)
+    assert len(fabio.rows) == 4 + 2   # header rows + one task with its description
+    # header rows and totals are untouched
+    assert summary(doc, "Total effort") == summary(full, "Total effort")
+    # a user without activity keeps one row saying so
+    bruno = user_table(doc, "Marco BRUNO")
+    assert len(bruno.rows) == 4 + 2
+    assert "No activity in the reporting period" in bruno.rows[5].cells[1].text
+
+
+def test_save_app_state_keeps_prefs(tool):
+    tool.save_pref("hide_empty_tasks", True)
+    tool.save_app_state(None, [], [], "Fabio CIALFI", "")
+    assert tool.load_pref("hide_empty_tasks") is True
+    import json
+    assert json.loads(tool.APP_STATE_FILE.read_text(encoding="utf-8"))["last_user"] == "Fabio CIALFI"
